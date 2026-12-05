@@ -4,7 +4,7 @@ sh /out/scripts/install-go-toolchain.sh /out/scripts/go-toolchain-selected.json
 cp -a /upstream /src
 cd /src
 git apply /out/scripts/patches/0000-security-baseline.patch
-printf '%s\n' '3cb6369c9404189296678bfbc26c9f2a69b27f487e678081938e8bd19c7cc0fb  go.mod' '1168b35ffedb632fbff67a0cb4143ef2b0ba811d48837b4fb3752c43403f0be5  go.sum' | sha256sum -c -
+printf '%s\n' 'af4c732145f77d06ffe314294884a464448f0d9dc7c6b774d11e0194522cf201  go.mod' '25daa8e96fafe13fe4d60e581905b957d602559f602154c7d72cdfe3746aa96c  go.sum' | sha256sum -c -
 export GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOMAXPROCS=2
 test "$(go version | cut -d ' ' -f 3)" = go1.27.4
 git apply /out/scripts/patches/0000-approved-prebuilt-profiles.patch
