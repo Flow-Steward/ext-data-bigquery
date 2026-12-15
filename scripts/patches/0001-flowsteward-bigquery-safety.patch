@@ -306,3 +306,214 @@ index 89aea9acb8bfbaf680ba04f7a1d6ffe08612417e..a61ea52b4058c9b851c72fea7908a98a
  	statementType := dryRunJob.Statistics.Query.StatementType
  
  	switch source.BigQueryWriteMode() {
+diff --git a/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go b/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go
+index 5a35d20f8fd1394a9202c89f2f703c357d0dde7d..e9c745fa1a36ef4bc73e049fda7425afd63e8280 100644
+--- a/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go
++++ b/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go
+@@ -129,8 +129,9 @@ func TestInvokeBoundsResultWithLimitAndPrefix(t *testing.T) {
+ 	}
+ 
+ 	source := &bigquerycommon.MockSource{
+-		Project: "test-project",
+-		Client:  newFakeTablesClient(t, allIDs),
++		Project:         "test-project",
++		Client:          newFakeTablesClient(t, allIDs),
++		AllowedDatasets: []string{"test-project.test-dataset"},
+ 	}
+ 	params, err := tool.GetParameters(source)
+ 	if err != nil {
+@@ -196,7 +197,10 @@ func TestInvokeRejectsNegativeLimit(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("Initialize failed: %v", err)
+ 	}
+-	source := &bigquerycommon.MockSource{Project: "test-project"}
++	source := &bigquerycommon.MockSource{
++		Project:         "test-project",
++		AllowedDatasets: []string{"test-project.test-dataset"},
++	}
+ 	params, err := tool.GetParameters(source)
+ 	if err != nil {
+ 		t.Fatalf("GetParameters failed: %v", err)
+diff --git a/internal/tools/bigquery/bigquerysql/bigquerysql_test.go b/internal/tools/bigquery/bigquerysql/bigquerysql_test.go
+index c55133b46d7b37bc2ca7b04d3486a9f8d28bea80..8fa8b9b831c085fadebf05ec73684b6fb958e658 100644
+--- a/internal/tools/bigquery/bigquerysql/bigquerysql_test.go
++++ b/internal/tools/bigquery/bigquerysql/bigquerysql_test.go
+@@ -17,6 +17,7 @@ package bigquerysql
+ import (
+ 	"bytes"
+ 	"context"
++	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"reflect"
+@@ -470,7 +471,7 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			args:           map[string]any{"table": "testproj.allowed_ds.users; DROP TABLE testproj.allowed_ds.victim --", "id": 42},
+ 			writeMode:      bigqueryds.WriteModeBlocked,
+ 			dryRunResponse: scriptResp,
+-			wantErrSub:     "write mode is 'blocked', only SELECT statements are allowed",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+ 			desc:           "blocked rejects DML statement",
+@@ -479,7 +480,7 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			args:           map[string]any{"id": 42},
+ 			writeMode:      bigqueryds.WriteModeBlocked,
+ 			dryRunResponse: deleteResp,
+-			wantErrSub:     "write mode is 'blocked', only SELECT statements are allowed",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+ 			desc:            "blocked runs SELECT on allowed dataset",
+@@ -493,12 +494,14 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			wantSQL:         "SELECT * FROM testproj.allowed_ds.users WHERE id = @id",
+ 		},
+ 		{
+-			desc:           "allowed runs DML statement",
+-			statement:      "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+-			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+-			args:           map[string]any{"id": 42},
+-			dryRunResponse: deleteResp,
+-			wantSQL:        "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
++			desc:            "allowed runs DML statement",
++			statement:       "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
++			params:          parameters.Parameters{parameters.NewIntParameter("id", "row id")},
++			args:            map[string]any{"id": 42},
++			dryRunResponse:  deleteResp,
++			writeMode:       bigqueryds.WriteModeAllowed,
++			allowedDatasets: []string{"testproj.allowed_ds"},
++			wantSQL:         "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+ 		},
+ 		{
+ 			desc:           "protected rejects injected script",
+@@ -509,17 +512,17 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			writeMode:      bigqueryds.WriteModeProtected,
+ 			session:        &bigqueryds.Session{ID: "sess-123", ProjectID: "testproj", DatasetID: "_anon_session_ds"},
+ 			dryRunResponse: scriptResp,
+-			wantErrSub:     "protected write mode only supports SELECT statements",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+-			desc:           "protected runs write to session temp table",
++			desc:           "workflow rejects protected writes to session temp tables",
+ 			statement:      "INSERT INTO temp_t (id) VALUES (@id)",
+ 			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+ 			args:           map[string]any{"id": 42},
+ 			writeMode:      bigqueryds.WriteModeProtected,
+ 			session:        &bigqueryds.Session{ID: "sess-123", ProjectID: "testproj", DatasetID: "_anon_session_ds"},
+ 			dryRunResponse: insertSessionResp,
+-			wantSQL:        "INSERT INTO temp_t (id) VALUES (@id)",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+ 			desc:           "protected fails closed on incomplete session before dry run",
+@@ -545,13 +548,41 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 
+ 	for _, tc := range tcs {
+ 		t.Run(tc.desc, func(t *testing.T) {
++			calledSQL := make(chan string, 1)
++			const completedJob = `{"jobReference":{"projectId":"testproj","jobId":"test-job","location":"US"},"configuration":{"query":{}},"status":{"state":"DONE"},"statistics":{"query":{"totalBytesProcessed":"0"}}}`
+ 			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				if tc.dryRunResponse == "" {
+-					http.Error(w, "unexpected dry run request", http.StatusInternalServerError)
+-					return
+-				}
+ 				w.Header().Set("Content-Type", "application/json")
+-				_, _ = w.Write([]byte(tc.dryRunResponse))
++				switch {
++				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/jobs"):
++					var request bigqueryrestapi.Job
++					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Configuration == nil || request.Configuration.Query == nil {
++						http.Error(w, "invalid query job", http.StatusBadRequest)
++						return
++					}
++					if request.Configuration.DryRun {
++						if tc.dryRunResponse == "" {
++							http.Error(w, "unexpected dry run request", http.StatusInternalServerError)
++							return
++						}
++						_, _ = w.Write([]byte(tc.dryRunResponse))
++						return
++					}
++					select {
++					case calledSQL <- request.Configuration.Query.Query:
++					default:
++						http.Error(w, "unexpected additional query job", http.StatusInternalServerError)
++						return
++					}
++					_, _ = w.Write([]byte(completedJob))
++				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/tables/"):
++					_, _ = w.Write([]byte(`{"type":"TABLE"}`))
++				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/queries/test-job"):
++					_, _ = w.Write([]byte(`{"jobComplete":true,"totalRows":"0","schema":{"fields":[]}}`))
++				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs/test-job"):
++					_, _ = w.Write([]byte(completedJob))
++				default:
++					http.NotFound(w, r)
++				}
+ 			}))
+ 			defer mockServer.Close()
+ 
+@@ -571,12 +602,27 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 				t.Fatalf("failed to create mocked BigQuery REST service: %v", err)
+ 			}
+ 
+-			src := &bqutil.MockSource{
++			allowedDatasets := make(map[string]struct{}, len(tc.allowedDatasets))
++			for _, name := range tc.allowedDatasets {
++				allowedDatasets[name] = struct{}{}
++			}
++			src := &bigqueryds.Source{
++				Config: bigqueryds.Config{
++					Project:            "testproj",
++					Location:           "US",
++					WriteMode:          tc.writeMode,
++					WorkflowJobID:      "test-job",
++					MaxQueryResultRows: 100,
++				},
+ 				Client:          bqClient,
+-				Service:         restService,
+-				AllowedDatasets: tc.allowedDatasets,
+-				WriteMode:       tc.writeMode,
+-				Session:         tc.session,
++				RestService:     restService,
++				AllowedDatasets: allowedDatasets,
++				SessionProvider: func(context.Context) (*bigqueryds.Session, error) {
++					if tc.session == nil {
++						return &bigqueryds.Session{ID: "incomplete-session"}, nil
++					}
++					return tc.session, nil
++				},
+ 			}
+ 			cfg := Config{
+ 				ConfigBase:         tools.ConfigBase{Name: "my_bq_sql_tool", Description: "Run custom BigQuery SQL"},
+@@ -600,12 +646,17 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			}
+ 
+ 			_, tbErr := tool.Invoke(ctx, src, paramVals, "")
++			var submittedSQL string
++			select {
++			case submittedSQL = <-calledSQL:
++			default:
++			}
+ 			if tc.wantErrSub != "" {
+ 				if tbErr == nil || !strings.Contains(tbErr.Error(), tc.wantErrSub) {
+ 					t.Errorf("got error %v, want substring %q", tbErr, tc.wantErrSub)
+ 				}
+-				if src.CalledSQL != "" {
+-					t.Errorf("expected RunSQL not to be called, got SQL %q", src.CalledSQL)
++				if submittedSQL != "" {
++					t.Errorf("expected RunSQL not to be called, got SQL %q", submittedSQL)
+ 				}
+ 				return
+ 			}
+@@ -613,8 +664,8 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			if tbErr != nil {
+ 				t.Fatalf("unexpected error: %v", tbErr)
+ 			}
+-			if src.CalledSQL != tc.wantSQL {
+-				t.Errorf("got CalledSQL %q, want %q", src.CalledSQL, tc.wantSQL)
++			if submittedSQL != tc.wantSQL {
++				t.Errorf("got CalledSQL %q, want %q", submittedSQL, tc.wantSQL)
+ 			}
+ 		})
+ 	}
