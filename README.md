@@ -8,7 +8,7 @@ Dataset SQL reads one table with explicit columns, filters, ordering and a limit
 
 ## Workflow SQL reference
 
-`flowsteward.bigquery` provides two host-v2 actions through a minimal, patched Google MCP Toolbox v1.19.0 (`e396fc7d4787ac3aaa9b369764d91e4f9241ba9e`) binary:
+`flowsteward.bigquery` provides two host-v2 actions through a minimal, patched Google MCP Toolbox v1.20.0 (`a06773c5df4df550eec0bc52e43f3d336a70c5b5`) binary:
 
 - **Read rows (SELECT)**: one GoogleSQL SELECT, up to 100 rows, with job metadata and an explicit `truncated` flag.
 - **Write rows (INSERT, UPDATE, DELETE, MERGE)**: one INSERT, UPDATE, DELETE or MERGE. Requires a durable external-effect claim and is suppressed before I/O in test mode.
@@ -36,7 +36,7 @@ Write job IDs are deterministic hashes of account, project, connection, effect c
 
 ## Build and verification
 
-`./scripts/build_toolbox.sh` uses a digest-pinned Go 1.27.4 Docker image with 1 CPU/2 GiB. It builds only the BigQuery source and SQL tool imports for Linux AMD64 and ARM64, retaining upstream Apache licensing and patch provenance. The builder uses shared batch caches owned and cleaned by the batch coordinator. Each release ZIP contains exactly one target ELF, its checksum/provenance, Python source, public contracts, tests and the reproducible patch. Build with `TOOLBOX_SOURCE` pointing to an unmodified local checkout at the pinned commit. Package each target with `python3 scripts/package_extension.py --runtime-target linux-amd64` (or linux-arm64).
+`./scripts/build_toolbox.sh` installs the official Go 1.27.5 SDK in a digest-pinned bootstrap container with two CPUs and 4 GiB. It builds only the BigQuery source and SQL tool imports for Linux AMD64 and ARM64, retaining upstream Apache licensing and patch provenance. The builder uses shared batch caches owned and cleaned by the batch coordinator. Each release ZIP contains exactly one target ELF, its checksum/provenance, Python source, public contracts, tests and the reproducible patch. Build with `TOOLBOX_SOURCE` pointing to an unmodified local checkout at the pinned commit. Package each target with `python3 scripts/package_extension.py --runtime-target linux-amd64` (or linux-arm64).
 
 Offline tests cover host contracts, parameter guards, test-mode suppression, stable job identity, uncertainty and managed auth configuration; upstream BigQuery source, SQL tool and common utility unit suites plus added dry-run policy tests run in the native builder. Real Google Cloud integration is intentionally opt-in and skipped without credentials. No live BigQuery operation has been verified in this release environment; successful compilation and mock contracts do not imply cloud authentication, permission or service availability.
 
@@ -89,14 +89,14 @@ Pushes to `main` and pull requests run the shared extension build workflow. The 
 After the versioned release commit is on `main`, publish by pushing its version tag:
 
 ```sh
-git tag v1.1.19
-git push origin v1.1.19
+git tag v1.1.20
+git push origin v1.1.20
 ```
 
 The release workflow runs the shared checks, builds the target archives and publishes the GitHub release and checksums. Do not move an existing tag. To rerun a release for an existing tag, dispatch the same workflow:
 
 ```sh
-gh workflow run release.yml --repo Flow-Steward/ext-data-bigquery --ref main -f tag=v1.1.19
+gh workflow run release.yml --repo Flow-Steward/ext-data-bigquery --ref main -f tag=v1.1.20
 ```
 
 The manifest, descriptor (when present), package version and tag must identify the same release. Release publication uses the workflow token; no additional repository secret is required by these callers.

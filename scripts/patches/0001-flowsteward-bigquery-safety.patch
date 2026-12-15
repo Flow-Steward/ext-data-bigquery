@@ -1,13 +1,14 @@
 diff --git a/internal/sources/bigquery/bigquery.go b/internal/sources/bigquery/bigquery.go
-index 474b8ed54d..3cc44a643e 100644
+index c065649afce1a1a8f668c43f43b5a3bb10f66d6c..74b7f2823e42e57673e7027ed2ee4a023e852b09 100644
 --- a/internal/sources/bigquery/bigquery.go
 +++ b/internal/sources/bigquery/bigquery.go
-@@ -16,10 +16,12 @@ package bigquery
+@@ -16,11 +16,13 @@ package bigquery
  
  import (
  	"context"
 +	"encoding/json"
  	"fmt"
+ 	"math"
  	"math/big"
  	"net/http"
  	"net/url"
@@ -15,15 +16,7 @@ index 474b8ed54d..3cc44a643e 100644
  	"reflect"
  	"sort"
  	"strings"
-@@ -31,7 +33,6 @@ import (
- 	"github.com/goccy/go-yaml"
- 	"github.com/googleapis/mcp-toolbox/internal/sources"
- 	"github.com/googleapis/mcp-toolbox/internal/sources/dataplex/searchcatalog"
--	"github.com/googleapis/mcp-toolbox/internal/sources/sqlcommenter"
- 	"github.com/googleapis/mcp-toolbox/internal/tools"
- 	"github.com/googleapis/mcp-toolbox/internal/util"
- 	"github.com/googleapis/mcp-toolbox/internal/util/orderedmap"
-@@ -90,6 +91,8 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (sources
+@@ -92,6 +94,8 @@ func newConfig(ctx context.Context, name string, decoder *yaml.Decoder) (sources
  
  type Config struct {
  	// BigQuery configs
@@ -32,7 +25,7 @@ index 474b8ed54d..3cc44a643e 100644
  	Name                      string              `yaml:"name" validate:"required"`
  	Type                      string              `yaml:"type" validate:"required"`
  	Project                   string              `yaml:"project" validate:"required"`
-@@ -196,7 +199,15 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
+@@ -198,7 +202,15 @@ func (r Config) Initialize(ctx context.Context, tracer trace.Tracer) (sources.So
  
  	if strings.ToLower(r.UseClientOAuth) == "false" || r.UseClientOAuth == "" {
  		// Initializes a BigQuery Google SQL source
@@ -49,8 +42,8 @@ index 474b8ed54d..3cc44a643e 100644
  		if err != nil {
  			return nil, fmt.Errorf("error creating client from ADC: %w", err)
  		}
-@@ -609,70 +620,122 @@ func (s *Source) RetrieveClientAndService(accessToken tools.AccessToken) (*bigqu
- 	return bqClient, restService, nil
+@@ -623,70 +635,122 @@ func (s *Source) AppendJobLabels(ctx context.Context, labels map[string]string)
+ 	return sqlcommenter.AppendLabels(ctx, labels, SourceType, s.SQLCommenter)
  }
  
 -func (s *Source) RunSQL(ctx context.Context, bqClient *bigqueryapi.Client, statement, statementType string, params []bigqueryapi.QueryParameter, connProps []*bigqueryapi.ConnectionProperty, labels map[string]string) (any, error) {
@@ -82,7 +75,7 @@ index 474b8ed54d..3cc44a643e 100644
 -	// BigQuery attaches SQLCommenter attributes as native job labels rather
 -	// than SQL-text comments, so they surface in INFORMATION_SCHEMA.JOBS and
 -	// billing exports without query text parsing.
--	labels = sqlcommenter.AppendLabels(ctx, labels, SourceType, s.SQLCommenter)
+-	labels = s.AppendJobLabels(ctx, labels)
 -	if labels != nil {
 -		query.Labels = labels
 +	if len(stats.ReferencedRoutines) != 0 {
@@ -158,7 +151,7 @@ index 474b8ed54d..3cc44a643e 100644
 -		schema := it.Schema
 -		row := orderedmap.Row{}
 -		for i, field := range schema {
--			row.Add(field.Name, NormalizeValue(val[i]))
+-			row.Add(field.Name, NormalizeFieldValue(field, val[i]))
 +		it.PageInfo().MaxSize = s.MaxQueryResultRows
 +		total = it.TotalRows
 +		for len(out) < s.MaxQueryResultRows {
@@ -219,77 +212,11 @@ index 474b8ed54d..3cc44a643e 100644
  }
  
  // NormalizeValue converts BigQuery specific types to standard JSON-compatible types.
-diff --git a/internal/sources/bigquery/flowsteward_test.go b/internal/sources/bigquery/flowsteward_test.go
-new file mode 100644
-index 0000000000..2a136da293
---- /dev/null
-+++ b/internal/sources/bigquery/flowsteward_test.go
-@@ -0,0 +1,60 @@
-+package bigquery
-+
-+import (
-+	bigqueryapi "cloud.google.com/go/bigquery"
-+	"context"
-+	bigqueryrestapi "google.golang.org/api/bigquery/v2"
-+	"testing"
-+)
-+
-+func TestFlowStewardDryRunPolicy(t *testing.T) {
-+	for _, tc := range []struct {
-+		mode, kind string
-+		allowed    bool
-+	}{
-+		{WriteModeBlocked, "SELECT", true}, {WriteModeBlocked, "DELETE", false},
-+		{WriteModeAllowed, "SELECT", false}, {WriteModeAllowed, "DELETE", true},
-+		{WriteModeAllowed, "INSERT", true}, {WriteModeAllowed, "UPDATE", true},
-+		{WriteModeAllowed, "MERGE", true}, {WriteModeAllowed, "SCRIPT", false},
-+		{WriteModeAllowed, "CREATE_TABLE", false},
-+	} {
-+		source := &Source{Config: Config{Project: "project", WriteMode: tc.mode}, AllowedDatasets: map[string]struct{}{"project.workflow": {}}}
-+		job := &bigqueryrestapi.Job{Statistics: &bigqueryrestapi.JobStatistics{Query: &bigqueryrestapi.JobStatistics2{StatementType: tc.kind}}}
-+		err := source.ValidateWorkflowDryRun(context.Background(), job)
-+		if (err == nil) != tc.allowed {
-+			t.Fatalf("mode=%s type=%s allowed=%v err=%v", tc.mode, tc.kind, tc.allowed, err)
-+		}
-+	}
-+}
-+func TestFlowStewardRejectsUnverifiedReferences(t *testing.T) {
-+	source := &Source{Config: Config{Project: "project", WriteMode: WriteModeBlocked}, AllowedDatasets: map[string]struct{}{"project.workflow": {}}}
-+	if source.ValidateWorkflowDryRun(context.Background(), nil) == nil {
-+		t.Fatal("nil dry-run accepted")
-+	}
-+	job := &bigqueryrestapi.Job{Statistics: &bigqueryrestapi.JobStatistics{Query: &bigqueryrestapi.JobStatistics2{StatementType: "SELECT", ReferencedTables: []*bigqueryrestapi.TableReference{{ProjectId: "other", DatasetId: "workflow", TableId: "t"}}}}}
-+	if source.ValidateWorkflowDryRun(context.Background(), job) == nil {
-+		t.Fatal("cross-project reference accepted")
-+	}
-+	job.Statistics.Query.ReferencedTables = nil
-+	job.Statistics.Query.ReferencedRoutines = []*bigqueryrestapi.RoutineReference{{ProjectId: "project", DatasetId: "workflow", RoutineId: "remote"}}
-+	if source.ValidateWorkflowDryRun(context.Background(), job) == nil {
-+		t.Fatal("stored routine accepted")
-+	}
-+	job.Statistics.Query.ReferencedRoutines = nil
-+	job.Statistics.Query.ReferencedTables = make([]*bigqueryrestapi.TableReference, 50)
-+	if source.ValidateWorkflowDryRun(context.Background(), job) == nil {
-+		t.Fatal("incomplete reference metadata accepted")
-+	}
-+}
-+func TestFlowStewardMergeCounters(t *testing.T) {
-+	stats := &bigqueryapi.QueryStatistics{DMLStats: &bigqueryapi.DMLStatistics{InsertedRowCount: 2, UpdatedRowCount: 3, DeletedRowCount: 4}}
-+	if count, known := workflowAffectedRows(stats, "MERGE"); !known || count != 9 {
-+		t.Fatal("MERGE mutation counts lost")
-+	}
-+	if _, known := workflowAffectedRows(&bigqueryapi.QueryStatistics{}, "MERGE"); known {
-+		t.Fatal("unknown MERGE count reported as zero")
-+	}
-+	if count, known := workflowAffectedRows(&bigqueryapi.QueryStatistics{NumDMLAffectedRows: 4}, "INSERT"); !known || count != 4 {
-+		t.Fatal("INSERT count lost")
-+	}
-+}
 diff --git a/internal/tools/bigquery/bigquerycommon/util.go b/internal/tools/bigquery/bigquerycommon/util.go
-index 20a6e28692..faff05ade0 100644
+index a985ec278ae56b090c192d7556549b2112a0946f..de7256498b015d7a4bbe917797ebbfaa9a3fd43c 100644
 --- a/internal/tools/bigquery/bigquerycommon/util.go
 +++ b/internal/tools/bigquery/bigquerycommon/util.go
-@@ -99,6 +99,7 @@ func DryRunQuery(
+@@ -100,6 +100,7 @@ func DryRunQuery(
  			DryRun: true,
  			Query: &bigqueryrestapi.JobConfigurationQuery{
  				Query:                sql,
@@ -298,7 +225,7 @@ index 20a6e28692..faff05ade0 100644
  				ConnectionProperties: restConnProps,
  				QueryParameters:      params,
 diff --git a/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo.go b/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo.go
-index 8bf691cc9e..e9466953f6 100644
+index 39aba8d46bf7908331ec6a6d4d39e5ca137b890e..7ba6e034559ebbd5f0a94bb5465e4109c0c04a0f 100644
 --- a/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo.go
 +++ b/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo.go
 @@ -130,7 +130,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
@@ -311,7 +238,7 @@ index 8bf691cc9e..e9466953f6 100644
  	}
  
 diff --git a/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo_test.go b/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo_test.go
-index a57a735112..6b26929b10 100644
+index a57a73511275b167075fb47cf5228a796e3b89fb..6b26929b1026aebce0a9d167c336374702228d6d 100644
 --- a/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo_test.go
 +++ b/internal/tools/bigquery/bigquerygettableinfo/bigquerygettableinfo_test.go
 @@ -246,7 +246,8 @@ func TestInvokeBigQueryGetTableInfo(t *testing.T) {
@@ -324,120 +251,11 @@ index a57a735112..6b26929b10 100644
  	}
  
  	cfg := Config{
-diff --git a/internal/tools/bigquery/bigquerygettableinfo/flowsteward_metadata_test.go b/internal/tools/bigquery/bigquerygettableinfo/flowsteward_metadata_test.go
-new file mode 100644
-index 0000000000..4595b4f5a9
---- /dev/null
-+++ b/internal/tools/bigquery/bigquerygettableinfo/flowsteward_metadata_test.go
-@@ -0,0 +1,103 @@
-+package bigquerygettableinfo
-+
-+import (
-+	"context"
-+	"encoding/json"
-+	"io"
-+	"net/http"
-+	"strings"
-+	"testing"
-+
-+	bigqueryapi "cloud.google.com/go/bigquery"
-+	bqsource "github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
-+	"github.com/googleapis/mcp-toolbox/internal/testutils"
-+	"github.com/googleapis/mcp-toolbox/internal/tools"
-+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
-+	"google.golang.org/api/option"
-+)
-+
-+type workflowTransport func(*http.Request) (*http.Response, error)
-+
-+func (f workflowTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-+
-+func workflowFixture(t *testing.T, response func(*http.Request, int) string) (*Tool, *bqsource.Source, *int) {
-+	t.Helper()
-+	calls := new(int)
-+	transport := workflowTransport(func(r *http.Request) (*http.Response, error) {
-+		*calls++
-+		if r.Method != "GET" || r.URL.Host != "bigquery.googleapis.com" {
-+			t.Fatalf("unexpected provider request: %s %s", r.Method, r.URL)
-+		}
-+		body := response(r, *calls)
-+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-+	})
-+	client, err := bigqueryapi.NewClient(context.Background(), "test-project", option.WithHTTPClient(&http.Client{Transport: transport}))
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	t.Cleanup(func() { client.Close() })
-+	source := &bqsource.Source{Config: bqsource.Config{Project: "test-project"}, Client: client, AllowedDatasets: map[string]struct{}{"test-project.workflow": {}, "other-project.workflow": {}}}
-+	cfg := Config{ConfigBase: tools.ConfigBase{Name: "metadata", Description: "bounded metadata"}, Source: "s"}
-+	tool, err := cfg.Initialize(context.Background())
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	actual := tool.(Tool)
-+	return &actual, source, calls
-+}
-+
-+func workflowParams(project, dataset string) parameters.ParamValues {
-+	return parameters.ParamValues{{Name: "project", Value: project}, {Name: "dataset", Value: dataset}, {Name: "table", Value: "people"}}
-+}
-+
-+func TestFlowStewardMetadataScopeBeforeWire(t *testing.T) {
-+	tool, provider, calls := workflowFixture(t, func(*http.Request, int) string { t.Fatal("scope escaped"); return "" })
-+	for _, params := range []parameters.ParamValues{workflowParams("other-project", "workflow"), workflowParams("test-project", "forbidden")} {
-+		if _, err := tool.Invoke(workflowContext(t), provider, params, ""); err == nil {
-+			t.Fatal("out of scope metadata accepted")
-+		}
-+	}
-+	if *calls != 0 {
-+		t.Fatal("out of scope request reached Google")
-+	}
-+}
-+
-+func TestFlowStewardTableMetadataWireAndJSONShape(t *testing.T) {
-+	tool, provider, calls := workflowFixture(t, func(r *http.Request, n int) string {
-+		if r.URL.Path != "/bigquery/v2/projects/test-project/datasets/workflow/tables/people" {
-+			t.Fatalf("unexpected metadata path: %s", r.URL)
-+		}
-+		return `{"tableReference":{"projectId":"test-project","datasetId":"workflow","tableId":"people"},"type":"TABLE","schema":{"fields":[{"name":"name","type":"STRING","mode":"NULLABLE"}]}}`
-+	})
-+	value, err := tool.Invoke(workflowContext(t), provider, workflowParams("test-project", "workflow"), "")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	encoded, marshalErr := json.Marshal(value)
-+	if marshalErr != nil {
-+		t.Fatal(marshalErr)
-+	}
-+	var shape map[string]any
-+	if err := json.Unmarshal(encoded, &shape); err != nil {
-+		t.Fatal(err)
-+	}
-+	if shape["Type"] != "TABLE" {
-+		t.Fatalf("metadata type shape: %s", encoded)
-+	}
-+	columns := shape["Schema"].([]any)
-+	if len(columns) != 1 || columns[0].(map[string]any)["Name"] != "name" {
-+		t.Fatalf("schema shape: %s", encoded)
-+	}
-+	if *calls != 1 {
-+		t.Fatalf("requests=%d", *calls)
-+	}
-+}
-+
-+func workflowContext(t *testing.T) context.Context {
-+	t.Helper()
-+	ctx, err := testutils.ContextWithNewLogger()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	return ctx
-+}
 diff --git a/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids.go b/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids.go
-index ea807e3b06..81335ace07 100644
+index 8b9fdef972c77722a65f2db5d73eda0fe3f40b0a..530dea370556c6d92ab0dadee220b445caaa1b8f 100644
 --- a/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids.go
 +++ b/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids.go
-@@ -125,7 +125,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
+@@ -128,7 +128,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
  		return nil, util.NewAgentError(fmt.Sprintf("invalid or missing '%s' parameter; expected a string", datasetKey), nil)
  	}
  
@@ -446,173 +264,38 @@ index ea807e3b06..81335ace07 100644
  		return nil, util.NewAgentError(fmt.Sprintf("access denied to dataset '%s' because it is not in the configured list of allowed datasets for project '%s'", datasetId, projectId), nil)
  	}
  
-@@ -143,6 +143,7 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
+@@ -164,10 +164,11 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
  
- 	var tableIds []any
+ 	tableIds := []any{}
  	tableIterator := dsHandle.Tables(ctx)
+-	if limit > 0 && prefix == "" {
 +	tableIterator.PageInfo().MaxSize = 101
- 	for {
++	if limit > 0 && limit < 101 && prefix == "" {
+ 		tableIterator.PageInfo().MaxSize = limit
+ 	}
+-	for limit == 0 || len(tableIds) < limit {
++	for scanned := 0; limit == 0 || len(tableIds) < limit; scanned++ {
  		table, err := tableIterator.Next()
  		if err == iterator.Done {
-@@ -152,6 +153,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
+ 			break
+@@ -176,6 +177,9 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
  			return nil, util.ProcessGcpError(err)
  		}
  
-+		if len(tableIds) >= 100 {
++		if scanned >= 100 {
 +			return nil, util.NewAgentError("schema table limit exceeded (100)", nil)
 +		}
  		// Remove leading and trailing quotes
  		id := table.TableID
  		if len(id) >= 2 && id[0] == '"' && id[len(id)-1] == '"' {
-diff --git a/internal/tools/bigquery/bigquerylisttableids/flowsteward_metadata_test.go b/internal/tools/bigquery/bigquerylisttableids/flowsteward_metadata_test.go
-new file mode 100644
-index 0000000000..ee0ea42e93
---- /dev/null
-+++ b/internal/tools/bigquery/bigquerylisttableids/flowsteward_metadata_test.go
-@@ -0,0 +1,135 @@
-+package bigquerylisttableids
-+
-+import (
-+	"context"
-+	"fmt"
-+	"io"
-+	"net/http"
-+	"strings"
-+	"testing"
-+
-+	bigqueryapi "cloud.google.com/go/bigquery"
-+	bqsource "github.com/googleapis/mcp-toolbox/internal/sources/bigquery"
-+	"github.com/googleapis/mcp-toolbox/internal/testutils"
-+	"github.com/googleapis/mcp-toolbox/internal/tools"
-+	"github.com/googleapis/mcp-toolbox/internal/util/parameters"
-+	"google.golang.org/api/option"
-+)
-+
-+type workflowTransport func(*http.Request) (*http.Response, error)
-+
-+func (f workflowTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
-+
-+func workflowFixture(t *testing.T, response func(*http.Request, int) string) (*Tool, *bqsource.Source, *int) {
-+	t.Helper()
-+	calls := new(int)
-+	transport := workflowTransport(func(r *http.Request) (*http.Response, error) {
-+		*calls++
-+		if r.Method != "GET" || r.URL.Host != "bigquery.googleapis.com" {
-+			t.Fatalf("unexpected provider request: %s %s", r.Method, r.URL)
-+		}
-+		body := response(r, *calls)
-+		return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
-+	})
-+	client, err := bigqueryapi.NewClient(context.Background(), "test-project", option.WithHTTPClient(&http.Client{Transport: transport}))
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	t.Cleanup(func() { client.Close() })
-+	source := &bqsource.Source{Config: bqsource.Config{Project: "test-project"}, Client: client, AllowedDatasets: map[string]struct{}{"test-project.workflow": {}, "other-project.workflow": {}}}
-+	cfg := Config{ConfigBase: tools.ConfigBase{Name: "metadata", Description: "bounded metadata"}, Source: "s"}
-+	tool, err := cfg.Initialize(context.Background())
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	actual := tool.(Tool)
-+	return &actual, source, calls
-+}
-+
-+func workflowParams(project, dataset string) parameters.ParamValues {
-+	return parameters.ParamValues{{Name: "project", Value: project}, {Name: "dataset", Value: dataset}, {Name: "table", Value: "people"}}
-+}
-+
-+func TestFlowStewardMetadataScopeBeforeWire(t *testing.T) {
-+	tool, provider, calls := workflowFixture(t, func(*http.Request, int) string { t.Fatal("scope escaped"); return "" })
-+	for _, params := range []parameters.ParamValues{workflowParams("other-project", "workflow"), workflowParams("test-project", "forbidden")} {
-+		if _, err := tool.Invoke(workflowContext(t), provider, params, ""); err == nil {
-+			t.Fatal("out of scope metadata accepted")
-+		}
-+	}
-+	if *calls != 0 {
-+		t.Fatal("out of scope request reached Google")
-+	}
-+}
-+
-+func workflowTables(count int, next string) string {
-+	tables := make([]string, 0, count)
-+	for i := 0; i < count; i++ {
-+		tables = append(tables, fmt.Sprintf(`{"tableReference":{"projectId":"test-project","datasetId":"workflow","tableId":"t%d"}}`, i))
-+	}
-+	return `{"tables":[` + strings.Join(tables, ",") + `],"nextPageToken":"` + next + `"}`
-+}
-+func TestFlowStewardBoundedMetadataWire(t *testing.T) {
-+	for _, count := range []int{0, 2, 100, 101} {
-+		t.Run(fmt.Sprint(count), func(t *testing.T) {
-+			tool, provider, calls := workflowFixture(t, func(r *http.Request, n int) string {
-+				if n != 1 {
-+					t.Fatal("overflow made an extra page request")
-+				}
-+				if r.URL.Path != "/bigquery/v2/projects/test-project/datasets/workflow/tables" || r.URL.Query().Get("maxResults") != "101" {
-+					t.Fatalf("unbounded catalog request: %s", r.URL)
-+				}
-+				next := ""
-+				if count == 101 {
-+					next = "must-not-follow"
-+				}
-+				return workflowTables(count, next)
-+			})
-+			result, err := tool.Invoke(workflowContext(t), provider, workflowParams("test-project", "workflow"), "")
-+			if count == 101 {
-+				if err == nil || result != nil {
-+					t.Fatal("oversized schema silently truncated")
-+				}
-+			} else {
-+				if err != nil {
-+					t.Fatal(err)
-+				}
-+				if count > 0 && len(result.([]any)) != count {
-+					t.Fatal("metadata rows lost")
-+				}
-+			}
-+			if *calls != 1 {
-+				t.Fatalf("requests=%d", *calls)
-+			}
-+		})
-+	}
-+}
-+func TestFlowStewardPaginationBound(t *testing.T) {
-+	tool, provider, calls := workflowFixture(t, func(r *http.Request, n int) string {
-+		if n > 2 {
-+			t.Fatal("unexpected extra page")
-+		}
-+		if n == 1 {
-+			return workflowTables(100, "next")
-+		}
-+		if r.URL.Query().Get("pageToken") != "next" {
-+			t.Fatal("pagination token missing")
-+		}
-+		return workflowTables(1, "must-not-follow")
-+	})
-+	if result, err := tool.Invoke(workflowContext(t), provider, workflowParams("test-project", "workflow"), ""); err == nil || result != nil {
-+		t.Fatal("paginated overflow accepted")
-+	}
-+	if *calls != 2 {
-+		t.Fatalf("requests=%d", *calls)
-+	}
-+}
-+
-+func workflowContext(t *testing.T) context.Context {
-+	t.Helper()
-+	ctx, err := testutils.ContextWithNewLogger()
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	return ctx
-+}
 diff --git a/internal/tools/bigquery/bigquerysql/bigquerysql.go b/internal/tools/bigquery/bigquerysql/bigquerysql.go
-index 508c4daca7..420e7278df 100644
+index 89aea9acb8bfbaf680ba04f7a1d6ffe08612417e..a61ea52b4058c9b851c72fea7908a98a4d427d74 100644
 --- a/internal/tools/bigquery/bigquerysql/bigquerysql.go
 +++ b/internal/tools/bigquery/bigquerysql/bigquerysql.go
-@@ -162,6 +162,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
- 		return nil, util.ProcessGcpError(err)
+@@ -176,6 +176,13 @@ func (t Tool) Invoke(ctx context.Context, s sources.Source, params parameters.Pa
+ 	if dryRunJob == nil || dryRunJob.Statistics == nil || dryRunJob.Statistics.Query == nil {
+ 		return nil, util.NewClientServerError("dry run failed to return query statistics", http.StatusInternalServerError, nil)
  	}
- 
 +	workflowSource, ok := source.(*bigqueryds.Source)
 +	if !ok {
 +		return nil, util.NewAgentError("workflow source required", fmt.Errorf("unsupported source"))
@@ -621,5 +304,216 @@ index 508c4daca7..420e7278df 100644
 +		return nil, util.NewAgentError("workflow SQL policy rejected query", err)
 +	}
  	statementType := dryRunJob.Statistics.Query.StatementType
- 	resp, err := source.RunSQL(ctx, bqClient, newStatement, statementType, highLevelParams, connProps, map[string]string{"mcp-toolbox-tool": resourceType})
+ 
+ 	switch source.BigQueryWriteMode() {
+diff --git a/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go b/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go
+index 5a35d20f8fd1394a9202c89f2f703c357d0dde7d..e9c745fa1a36ef4bc73e049fda7425afd63e8280 100644
+--- a/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go
++++ b/internal/tools/bigquery/bigquerylisttableids/bigquerylisttableids_test.go
+@@ -129,8 +129,9 @@ func TestInvokeBoundsResultWithLimitAndPrefix(t *testing.T) {
+ 	}
+ 
+ 	source := &bigquerycommon.MockSource{
+-		Project: "test-project",
+-		Client:  newFakeTablesClient(t, allIDs),
++		Project:         "test-project",
++		Client:          newFakeTablesClient(t, allIDs),
++		AllowedDatasets: []string{"test-project.test-dataset"},
+ 	}
+ 	params, err := tool.GetParameters(source)
  	if err != nil {
+@@ -196,7 +197,10 @@ func TestInvokeRejectsNegativeLimit(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("Initialize failed: %v", err)
+ 	}
+-	source := &bigquerycommon.MockSource{Project: "test-project"}
++	source := &bigquerycommon.MockSource{
++		Project:         "test-project",
++		AllowedDatasets: []string{"test-project.test-dataset"},
++	}
+ 	params, err := tool.GetParameters(source)
+ 	if err != nil {
+ 		t.Fatalf("GetParameters failed: %v", err)
+diff --git a/internal/tools/bigquery/bigquerysql/bigquerysql_test.go b/internal/tools/bigquery/bigquerysql/bigquerysql_test.go
+index c55133b46d7b37bc2ca7b04d3486a9f8d28bea80..8fa8b9b831c085fadebf05ec73684b6fb958e658 100644
+--- a/internal/tools/bigquery/bigquerysql/bigquerysql_test.go
++++ b/internal/tools/bigquery/bigquerysql/bigquerysql_test.go
+@@ -17,6 +17,7 @@ package bigquerysql
+ import (
+ 	"bytes"
+ 	"context"
++	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"reflect"
+@@ -470,7 +471,7 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			args:           map[string]any{"table": "testproj.allowed_ds.users; DROP TABLE testproj.allowed_ds.victim --", "id": 42},
+ 			writeMode:      bigqueryds.WriteModeBlocked,
+ 			dryRunResponse: scriptResp,
+-			wantErrSub:     "write mode is 'blocked', only SELECT statements are allowed",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+ 			desc:           "blocked rejects DML statement",
+@@ -479,7 +480,7 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			args:           map[string]any{"id": 42},
+ 			writeMode:      bigqueryds.WriteModeBlocked,
+ 			dryRunResponse: deleteResp,
+-			wantErrSub:     "write mode is 'blocked', only SELECT statements are allowed",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+ 			desc:            "blocked runs SELECT on allowed dataset",
+@@ -493,12 +494,14 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			wantSQL:         "SELECT * FROM testproj.allowed_ds.users WHERE id = @id",
+ 		},
+ 		{
+-			desc:           "allowed runs DML statement",
+-			statement:      "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+-			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+-			args:           map[string]any{"id": 42},
+-			dryRunResponse: deleteResp,
+-			wantSQL:        "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
++			desc:            "allowed runs DML statement",
++			statement:       "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
++			params:          parameters.Parameters{parameters.NewIntParameter("id", "row id")},
++			args:            map[string]any{"id": 42},
++			dryRunResponse:  deleteResp,
++			writeMode:       bigqueryds.WriteModeAllowed,
++			allowedDatasets: []string{"testproj.allowed_ds"},
++			wantSQL:         "DELETE FROM `testproj.allowed_ds.users` WHERE id = @id",
+ 		},
+ 		{
+ 			desc:           "protected rejects injected script",
+@@ -509,17 +512,17 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			writeMode:      bigqueryds.WriteModeProtected,
+ 			session:        &bigqueryds.Session{ID: "sess-123", ProjectID: "testproj", DatasetID: "_anon_session_ds"},
+ 			dryRunResponse: scriptResp,
+-			wantErrSub:     "protected write mode only supports SELECT statements",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+-			desc:           "protected runs write to session temp table",
++			desc:           "workflow rejects protected writes to session temp tables",
+ 			statement:      "INSERT INTO temp_t (id) VALUES (@id)",
+ 			params:         parameters.Parameters{parameters.NewIntParameter("id", "row id")},
+ 			args:           map[string]any{"id": 42},
+ 			writeMode:      bigqueryds.WriteModeProtected,
+ 			session:        &bigqueryds.Session{ID: "sess-123", ProjectID: "testproj", DatasetID: "_anon_session_ds"},
+ 			dryRunResponse: insertSessionResp,
+-			wantSQL:        "INSERT INTO temp_t (id) VALUES (@id)",
++			wantErrSub:     "statement type is not permitted by workflow action",
+ 		},
+ 		{
+ 			desc:           "protected fails closed on incomplete session before dry run",
+@@ -545,13 +548,41 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 
+ 	for _, tc := range tcs {
+ 		t.Run(tc.desc, func(t *testing.T) {
++			calledSQL := make(chan string, 1)
++			const completedJob = `{"jobReference":{"projectId":"testproj","jobId":"test-job","location":"US"},"configuration":{"query":{}},"status":{"state":"DONE"},"statistics":{"query":{"totalBytesProcessed":"0"}}}`
+ 			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-				if tc.dryRunResponse == "" {
+-					http.Error(w, "unexpected dry run request", http.StatusInternalServerError)
+-					return
+-				}
+ 				w.Header().Set("Content-Type", "application/json")
+-				_, _ = w.Write([]byte(tc.dryRunResponse))
++				switch {
++				case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/jobs"):
++					var request bigqueryrestapi.Job
++					if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request.Configuration == nil || request.Configuration.Query == nil {
++						http.Error(w, "invalid query job", http.StatusBadRequest)
++						return
++					}
++					if request.Configuration.DryRun {
++						if tc.dryRunResponse == "" {
++							http.Error(w, "unexpected dry run request", http.StatusInternalServerError)
++							return
++						}
++						_, _ = w.Write([]byte(tc.dryRunResponse))
++						return
++					}
++					select {
++					case calledSQL <- request.Configuration.Query.Query:
++					default:
++						http.Error(w, "unexpected additional query job", http.StatusInternalServerError)
++						return
++					}
++					_, _ = w.Write([]byte(completedJob))
++				case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/tables/"):
++					_, _ = w.Write([]byte(`{"type":"TABLE"}`))
++				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/queries/test-job"):
++					_, _ = w.Write([]byte(`{"jobComplete":true,"totalRows":"0","schema":{"fields":[]}}`))
++				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/jobs/test-job"):
++					_, _ = w.Write([]byte(completedJob))
++				default:
++					http.NotFound(w, r)
++				}
+ 			}))
+ 			defer mockServer.Close()
+ 
+@@ -571,12 +602,27 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 				t.Fatalf("failed to create mocked BigQuery REST service: %v", err)
+ 			}
+ 
+-			src := &bqutil.MockSource{
++			allowedDatasets := make(map[string]struct{}, len(tc.allowedDatasets))
++			for _, name := range tc.allowedDatasets {
++				allowedDatasets[name] = struct{}{}
++			}
++			src := &bigqueryds.Source{
++				Config: bigqueryds.Config{
++					Project:            "testproj",
++					Location:           "US",
++					WriteMode:          tc.writeMode,
++					WorkflowJobID:      "test-job",
++					MaxQueryResultRows: 100,
++				},
+ 				Client:          bqClient,
+-				Service:         restService,
+-				AllowedDatasets: tc.allowedDatasets,
+-				WriteMode:       tc.writeMode,
+-				Session:         tc.session,
++				RestService:     restService,
++				AllowedDatasets: allowedDatasets,
++				SessionProvider: func(context.Context) (*bigqueryds.Session, error) {
++					if tc.session == nil {
++						return &bigqueryds.Session{ID: "incomplete-session"}, nil
++					}
++					return tc.session, nil
++				},
+ 			}
+ 			cfg := Config{
+ 				ConfigBase:         tools.ConfigBase{Name: "my_bq_sql_tool", Description: "Run custom BigQuery SQL"},
+@@ -600,12 +646,17 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			}
+ 
+ 			_, tbErr := tool.Invoke(ctx, src, paramVals, "")
++			var submittedSQL string
++			select {
++			case submittedSQL = <-calledSQL:
++			default:
++			}
+ 			if tc.wantErrSub != "" {
+ 				if tbErr == nil || !strings.Contains(tbErr.Error(), tc.wantErrSub) {
+ 					t.Errorf("got error %v, want substring %q", tbErr, tc.wantErrSub)
+ 				}
+-				if src.CalledSQL != "" {
+-					t.Errorf("expected RunSQL not to be called, got SQL %q", src.CalledSQL)
++				if submittedSQL != "" {
++					t.Errorf("expected RunSQL not to be called, got SQL %q", submittedSQL)
+ 				}
+ 				return
+ 			}
+@@ -613,8 +664,8 @@ func TestInvokeSourceRestrictions(t *testing.T) {
+ 			if tbErr != nil {
+ 				t.Fatalf("unexpected error: %v", tbErr)
+ 			}
+-			if src.CalledSQL != tc.wantSQL {
+-				t.Errorf("got CalledSQL %q, want %q", src.CalledSQL, tc.wantSQL)
++			if submittedSQL != tc.wantSQL {
++				t.Errorf("got CalledSQL %q, want %q", submittedSQL, tc.wantSQL)
+ 			}
+ 		})
+ 	}
