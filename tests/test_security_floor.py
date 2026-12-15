@@ -52,13 +52,13 @@ def test_shipped_binary_dependency_security_floor(target):
 @pytest.mark.parametrize("target", ["linux-amd64", "linux-arm64"])
 def test_shipped_binary_go_security_floor(target):
     version, _, _ = NATIVE.build_info(ROOT / "bin" / target / "toolbox")
-    assert version == "go1.27.4", version
+    assert version == "go1.27.5", version
 
 
 def test_native_dependency_baseline_digest():
     baseline = ROOT / "scripts/patches/0000-security-baseline.patch"
     assert hashlib.sha256(baseline.read_bytes()).hexdigest() == (
-        "33eb100e0257ee26e55861ec221ce104874bb9cf27d9a65b24554b0c7f3ab73b"
+        "210ee8fc9117343d264488668d9be539b28e27a2c83050220b244fdf4688feac"
     )
     info = json.loads((ROOT / "toolbox-provenance.json").read_text())
     assert info["security_baseline"]["sha256"] == hashlib.sha256(baseline.read_bytes()).hexdigest()

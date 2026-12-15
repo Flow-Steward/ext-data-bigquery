@@ -4,9 +4,9 @@ sh /out/scripts/install-go-toolchain.sh /out/scripts/go-toolchain-selected.json
 cp -a /upstream /src
 cd /src
 git apply /out/scripts/patches/0000-security-baseline.patch
-printf '%s\n' 'af4c732145f77d06ffe314294884a464448f0d9dc7c6b774d11e0194522cf201  go.mod' '25daa8e96fafe13fe4d60e581905b957d602559f602154c7d72cdfe3746aa96c  go.sum' | sha256sum -c -
+printf '%s\n' 'a737b5a8e967e91ef70e4c54d44587476943915592541ad5dc4ffeff06ebb944  go.mod' 'b833abee022d8777b5be7d1a3db928374de4a55f8b9db3317b1bf0f3c572fc5b  go.sum' | sha256sum -c -
 export GOFLAGS=-mod=readonly GOTOOLCHAIN=local GOMAXPROCS=2
-test "$(go version | cut -d ' ' -f 3)" = go1.27.4
+test "$(go version | cut -d ' ' -f 3)" = go1.27.5
 git apply /out/scripts/patches/0000-approved-prebuilt-profiles.patch
 git apply /out/scripts/patches/0001-flowsteward-bigquery-safety.patch
 cat > cmd/internal/imports.go <<'IMPORTS'
@@ -22,11 +22,11 @@ IMPORTS
 test "$(grep -c 'internal/' cmd/internal/imports.go)" = 4
 sha256sum go.mod go.sum > /tmp/fs-module-lock
 go test -p 1 ./internal/sources/bigquery ./internal/tools/bigquery/bigquerycommon ./internal/tools/bigquery/bigquerysql ./internal/tools/bigquery/bigquerylisttableids ./internal/tools/bigquery/bigquerygettableinfo -count=1
-export SOURCE_DATE_EPOCH=1796345763
+export SOURCE_DATE_EPOCH=1796965535
 for target in linux-amd64 linux-arm64; do
  arch=${target#linux-}
  mkdir -p /out/bin/$target
- CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -p 1 -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X github.com/googleapis/mcp-toolbox/cmd.buildType=flowsteward.bigquery -X github.com/googleapis/mcp-toolbox/cmd.commitSha=e396fc7d4787ac3aaa9b369764d91e4f9241ba9e" -o /out/bin/$target/toolbox .
+ CGO_ENABLED=0 GOOS=linux GOARCH=$arch go build -p 1 -trimpath -buildvcs=false -ldflags "-s -w -buildid= -X github.com/googleapis/mcp-toolbox/cmd.buildType=flowsteward.bigquery -X github.com/googleapis/mcp-toolbox/cmd.commitSha=a06773c5df4df550eec0bc52e43f3d336a70c5b5" -o /out/bin/$target/toolbox .
  chmod 0755 /out/bin/$target/toolbox
  echo "[PASS] $target $(stat -c %s /out/bin/$target/toolbox) bytes"
 done
