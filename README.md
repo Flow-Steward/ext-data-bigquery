@@ -8,7 +8,7 @@ Dataset SQL reads one table with explicit columns, filters, ordering and a limit
 
 ## Workflow SQL reference
 
-`flowsteward.bigquery` provides two host-v2 actions through a minimal, patched Google MCP Toolbox v1.20.0 (`a06773c5df4df550eec0bc52e43f3d336a70c5b5`) binary:
+`flowsteward.bigquery` provides two host-v2 actions through a minimal, patched Google MCP Toolbox v1.21.0 (`546b0a379687e9128fd5016205992b290969e7cf`) binary:
 
 - **Read rows (SELECT)**: one GoogleSQL SELECT, up to 100 rows, with job metadata and an explicit `truncated` flag.
 - **Write rows (INSERT, UPDATE, DELETE, MERGE)**: one INSERT, UPDATE, DELETE or MERGE. Requires a durable external-effect claim and is suppressed before I/O in test mode.
@@ -89,14 +89,14 @@ Pushes to `main` and pull requests run the shared extension build workflow. The 
 After the versioned release commit is on `main`, publish by pushing its version tag:
 
 ```sh
-git tag v1.1.21
-git push origin v1.1.21
+git tag v1.1.22
+git push origin v1.1.22
 ```
 
 The release workflow runs the shared checks, builds the target archives and publishes the GitHub release and checksums. Do not move an existing tag. To rerun a release for an existing tag, dispatch the same workflow:
 
 ```sh
-gh workflow run release.yml --repo Flow-Steward/ext-data-bigquery --ref main -f tag=v1.1.21
+gh workflow run release.yml --repo Flow-Steward/ext-data-bigquery --ref main -f tag=v1.1.22
 ```
 
 The manifest, descriptor (when present), package version and tag must identify the same release. Release publication uses the workflow token; no additional repository secret is required by these callers.
